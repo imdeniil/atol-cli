@@ -1,16 +1,21 @@
 #!/usr/bin/php
 <?php
 /**
- * Интерактивный CLI для работы с чеками ATOL Online.
- * Навигация: ↑↓ — выбор, Enter — подтвердить, q/Esc — назад.
+ * CLI для работы с чеками ATOL Online.
  *
- * Данные загружаются из API личного кабинета ATOL.
- * Детали чека (позиции, оплата) подгружаются из ЛК по требованию.
- * Аккаунты сохраняются в зашифрованном виде.
+ * Интерактивный режим:
+ *   php atol_cli.php             Интерактивный TUI (стрелки, Enter)
+ *   php atol_cli.php --days=14   Период за 14 дней
  *
- * Использование:
- *   php atol_cli.php             Интерактивный режим (выбор аккаунта)
- *   php atol_cli.php --days=14   Период за 14 дней (по умолч. 30)
+ * Неинтерактивный режим (для скриптов и нейросетей):
+ *   php atol_cli.php accounts list                          Список аккаунтов
+ *   php atol_cli.php accounts add --name=X --lk-login=X ... Добавить аккаунт
+ *   php atol_cli.php receipts [--type=all|sell|refund|need_refund] [--days=30] [--account=0]
+ *   php atol_cli.php detail <UUID> [--account=0]            Детали чека
+ *   php atol_cli.php refund <UUID> [--account=0]            Отправить возврат
+ *   php atol_cli.php status <UUID> [--account=0]            Проверить статус
+ *
+ * В неинтерактивном режиме вывод — JSON в stdout, ошибки — в stderr.
  */
 
 $opts = getopt('', ['days:', 'help']);
@@ -37,6 +42,297 @@ $group_code    = null;
 $script_dir    = __DIR__;
 $accounts_file = $script_dir . '/.atol_accounts.enc';
 $state_file    = $script_dir . '/.atol_cli.state.json';
+
+// ===================== NON-INTERACTIVE CLI =====================
+
+if (isset($argv[1]) && !in_array($argv[1], ['--days', '--help'], true)) {
+    cli_main($argv, $argc);
+    exit(0);
+}
+
+/**
+ * Неинтерактивный режим — все команды выводят JSON в stdout.
+ */
+function cli_main($argv, $argc)
+{
+    global $script_dir, $accounts_file, $state_file;
+    global $token, $lk_cookies, $api_url, $login, $password, $group_code;
+
+    $command = $argv[1] ?? '';
+
+    switch ($command) {
+        case 'accounts':
+            $sub = $argv[2] ?? '';
+            if ($sub === 'list') {
+                $accounts = load_accounts();
+                $out = [];
+                foreach ($accounts as $i => $acc) {
+                    $out[] = [
+                        'index'   => $i,
+                        'name'    => $acc['name'],
+                        'lk_login'=> $acc['lk_login'],
+                        'is_test' => $acc['is_test'] ?? false,
+                    ];
+                }
+                cli_output(['accounts' => $out]);
+            } elseif ($sub === 'add') {
+                $p = cli_parse_args($argv, 3);
+                if (empty($p['name']) || empty($p['lk-login']) || empty($p['lk-pass']) || empty($p['api-login']) || empty($p['api-pass']) || empty($p['group'])) {
+                    cli_error('Missing required params: --name, --lk-login, --lk-pass, --api-login, --api-pass, --group');
+                }
+                $accounts = load_accounts();
+                $accounts[] = [
+                    'name'        => $p['name'],
+                    'lk_login'    => $p['lk-login'],
+                    'lk_password' => $p['lk-pass'],
+                    'login'       => $p['api-login'],
+                    'password'    => $p['api-pass'],
+                    'group_code'  => $p['group'],
+                    'is_test'     => isset($p['test']),
+                ];
+                save_accounts($accounts);
+                cli_output(['status' => 'ok', 'index' => count($accounts) - 1, 'name' => $p['name']]);
+            } else {
+                cli_error('Unknown accounts subcommand. Use: list, add');
+            }
+            break;
+
+        case 'receipts':
+            $p = cli_parse_args($argv, 2);
+            $type    = $p['type'] ?? 'all';
+            $days    = (int)($p['days'] ?? 30);
+            $acc_idx = (int)($p['account'] ?? 0);
+            $format  = $p['format'] ?? 'json';
+
+            $account = cli_get_account($acc_idx);
+            $cookies = lk_auth($account['lk_login'], $account['lk_password']);
+            if (!$cookies) cli_error('LK auth failed');
+
+            $journal = lk_fetch_journal($cookies, $days);
+            if ($journal === null) cli_error('Failed to fetch journal');
+
+            $state = load_state($state_file);
+            $receipts = load_receipts_from_api($journal, $state);
+            $filtered = filter_receipts($receipts, $type);
+
+            $out = [];
+            foreach ($filtered as $item) {
+                $r = $item['receipt'];
+                $out[] = [
+                    'uuid'        => $r['uuid'],
+                    'external_id' => $r['external_id'],
+                    'doc_type'    => $r['doc_type'],
+                    'status'      => $r['status'],
+                    'sum'         => $r['sum'],
+                    'timestamp'   => $r['timestamp'],
+                    'email'       => $r['email'],
+                    'phone'       => $r['phone'],
+                    'has_refund'  => $r['has_refund'],
+                ];
+            }
+
+            if ($format === 'table') {
+                foreach ($out as $r) {
+                    echo "{$r['doc_type']} | {$r['status']} | {$r['sum']} руб. | {$r['external_id']}" . ($r['has_refund'] ? ' [возврат]' : '') . "\n";
+                }
+            } else {
+                cli_output(['count' => count($out), 'receipts' => $out]);
+            }
+            break;
+
+        case 'detail':
+            $uuid = $argv[2] ?? '';
+            if (!$uuid) cli_error('Usage: detail <UUID>');
+            $p = cli_parse_args($argv, 3);
+            $acc_idx = (int)($p['account'] ?? 0);
+
+            $account = cli_get_account($acc_idx);
+            $cookies = lk_auth($account['lk_login'], $account['lk_password']);
+            if (!$cookies) cli_error('LK auth failed');
+
+            // Сначала получим журнал для дат
+            $journal = lk_fetch_journal($cookies, 90);
+            if ($journal === null) cli_error('Failed to fetch journal for date range');
+
+            $detail = lk_fetch_detail($cookies, $uuid);
+            if (!$detail) cli_error("Receipt {$uuid} not found");
+
+            cli_output($detail);
+            break;
+
+        case 'refund':
+            $uuid = $argv[2] ?? '';
+            if (!$uuid) cli_error('Usage: refund <UUID>');
+            $p = cli_parse_args($argv, 3);
+            $acc_idx = (int)($p['account'] ?? 0);
+
+            $account = cli_get_account($acc_idx);
+            cli_setup_api($account);
+
+            $cookies = lk_auth($account['lk_login'], $account['lk_password']);
+            if (!$cookies) cli_error('LK auth failed');
+            $lk_cookies = $cookies;
+
+            // Загрузить журнал чтобы получить датарендж
+            $journal = lk_fetch_journal($cookies, 90);
+            if ($journal === null) cli_error('Failed to fetch journal');
+
+            $detail = lk_fetch_detail($cookies, $uuid);
+            if (!$detail) cli_error("Receipt {$uuid} not found");
+
+            // Найти external_id из журнала
+            $external_id = '';
+            foreach ($journal as $item) {
+                if ($item['uuid'] === $uuid) {
+                    $external_id = $item['externalId'] ?? '';
+                    break;
+                }
+            }
+
+            // Подготовить receipt для возврата
+            $json_req = lk_detail_to_json_req($detail, $external_id);
+
+            $t = atol_auth();
+            if (!$t) cli_error('API auth failed');
+
+            $refund_ext_id = 'refund_' . $external_id . '_' . time();
+            $refund_body = [
+                'timestamp'   => date('d.m.Y H:i:s'),
+                'external_id' => $refund_ext_id,
+                'receipt'     => $json_req['receipt'],
+            ];
+
+            $url = "{$api_url}/{$group_code}/sell_refund/?token={$token}";
+            $result = atol_request($url, $refund_body, 'POST', $token);
+
+            if ($result && !empty($result['uuid'])) {
+                // Сохранить в state
+                $state = load_state($state_file);
+                $prefix = get_order_prefix($external_id);
+                if ($prefix) {
+                    $state['refunds'][$prefix] = [
+                        'uuid'            => $result['uuid'],
+                        'status'          => $result['status'],
+                        'ext_id'          => $refund_ext_id,
+                        'original_ext_id' => $external_id,
+                        'sent_at'         => date('Y-m-d H:i:s'),
+                    ];
+                    save_state($state_file, $state);
+                }
+                cli_output([
+                    'status'      => 'ok',
+                    'uuid'        => $result['uuid'],
+                    'refund_status' => $result['status'],
+                    'external_id' => $refund_ext_id,
+                ]);
+            } elseif ($result && !empty($result['error'])) {
+                cli_error('ATOL error: ' . ($result['error']['text'] ?? 'unknown'));
+            } else {
+                cli_error('No response from ATOL');
+            }
+            break;
+
+        case 'status':
+            $uuid = $argv[2] ?? '';
+            if (!$uuid) cli_error('Usage: status <UUID>');
+            $p = cli_parse_args($argv, 3);
+            $acc_idx = (int)($p['account'] ?? 0);
+
+            $account = cli_get_account($acc_idx);
+            cli_setup_api($account);
+
+            $t = atol_auth();
+            if (!$t) cli_error('API auth failed');
+
+            $url = "{$api_url}/{$group_code}/report/{$uuid}?token={$token}";
+            $result = atol_request($url, null, 'GET', $token);
+
+            if (!$result) cli_error('No response from ATOL');
+            cli_output($result);
+            break;
+
+        case 'help':
+        case '--help':
+        case '-h':
+            cli_help();
+            break;
+
+        default:
+            cli_error("Unknown command: {$command}. Use: accounts, receipts, detail, refund, status, help");
+    }
+    exit(0);
+}
+
+function cli_output($data)
+{
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT) . "\n";
+    exit(0);
+}
+
+function cli_error($msg)
+{
+    fwrite(STDERR, json_encode(['error' => $msg]) . "\n");
+    exit(1);
+}
+
+function cli_get_account($index)
+{
+    $accounts = load_accounts();
+    if (empty($accounts)) cli_error('No accounts configured. Use: php atol_cli.php accounts add ...');
+    if (!isset($accounts[$index])) cli_error("Account index {$index} not found. Available: 0-" . (count($accounts) - 1));
+    return $accounts[$index];
+}
+
+function cli_setup_api($account)
+{
+    global $api_url, $login, $password, $group_code;
+    $login      = $account['login'];
+    $password   = $account['password'];
+    $group_code = $account['group_code'];
+    $is_test    = $account['is_test'] ?? false;
+    $api_url    = $is_test
+        ? 'https://testonline.atol.ru/possystem/v5'
+        : 'https://online.atol.ru/possystem/v5';
+}
+
+function cli_help()
+{
+    echo "ATOL CLI — неинтерактивный режим\n\n";
+    echo "Команды:\n";
+    echo "  accounts list                                    Список аккаунтов\n";
+    echo "  accounts add --name=X --lk-login=X --lk-pass=X   Добавить аккаунт\n";
+    echo "             --api-login=X --api-pass=X --group=X [--test]\n";
+    echo "  receipts [--type=all|sell|refund|need_refund]    Список чеков\n";
+    echo "           [--days=30] [--account=0] [--format=json|table]\n";
+    echo "  detail <UUID> [--account=0]                      Детали чека\n";
+    echo "  refund <UUID> [--account=0]                      Отправить возврат\n";
+    echo "  status <UUID> [--account=0]                      Статус по UUID\n";
+    echo "  help                                             Эта справка\n\n";
+    echo "Вывод: JSON в stdout, ошибки — JSON в stderr.\n";
+    exit(0);
+}
+
+/**
+ * Парсинг --key=value аргументов из массива argv начиная с указанного индекса.
+ */
+function cli_parse_args($argv, $start)
+{
+    $opts = [];
+    $count = count($argv);
+    for ($i = $start; $i < $count; $i++) {
+        $arg = $argv[$i];
+        if (strpos($arg, '--') === 0) {
+            $body = substr($arg, 2);
+            $eq = strpos($body, '=');
+            if ($eq !== false) {
+                $opts[substr($body, 0, $eq)] = substr($body, $eq + 1);
+            } else {
+                $opts[$body] = true; // flag (--test)
+            }
+        }
+    }
+    return $opts;
+}
 
 // ===================== TERMINAL =====================
 
